@@ -73,6 +73,11 @@ class Supervisor {
       telegramChatId: this.config.telegramChatId,
       telegramSecret: this.config.telegramSecret,
       checkpointIntervalMs: this.config.checkpointIntervalMs || 5000
+      ,workerCount: this.config.workerCount
+      ,targetMode: this.config.targetMode || "set"
+      ,targetFile: this.config.targetFile || null
+      ,bloomSizeBits: this.config.bloomSizeBits || 8_388_608
+      ,bloomHashCount: this.config.bloomHashCount || 7
     };
 
     const workerProcess = fork("worker.js", [JSON.stringify(workerConfig)]);

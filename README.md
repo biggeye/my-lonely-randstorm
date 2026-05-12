@@ -107,6 +107,10 @@ Configuration files are JSON format with the following structure:
   "workerCount": 2,
   "cudaWorkerCount": 0,
   "runSeed": 12345,
+  "targetMode": "set",
+  "targetFile": "",
+  "bloomSizeBits": 8388608,
+  "bloomHashCount": 7,
   "targetAddresses": {
     "183RJpEcTPtr4kCRLeAfLNTnFLxjRFa29J": true,
     "1HhZ9gUMD7qcdkQXZWUdwfajCZ92t8eh9W": true
@@ -124,7 +128,10 @@ Configuration files are JSON format with the following structure:
 - `workerCount`: Number of CPU worker processes
 - `cudaWorkerCount`: Number of GPU worker processes (requires CUDA)
 - `runSeed`: Seed for deterministic random number generation
-- `targetAddresses`: Object with Bitcoin addresses as keys
+- `targetMode`: `set`, `file`, or `bloom`
+- `targetFile`: Optional newline-delimited address file for large target lists
+- `bloomSizeBits`/`bloomHashCount`: Bloom filter tuning when `targetMode=bloom`
+- `targetAddresses`: Object with Bitcoin addresses as keys (can be combined with `targetFile`)
 - `telegramChatId`/`telegramSecret`: Optional Telegram bot credentials
 - `checkpointIntervalMs`: How often to save progress (default: 5000ms)
 
@@ -211,6 +218,8 @@ The new architecture consists of several components:
 2. **Worker (`worker.js`)**
    - CPU-based key generation
    - Deterministic cursor-based iteration
+   - Worker-strided search space partitioning (`cursor += workerCount`) for clean horizontal scaling
+   - Flexible target loading (`set`, file-backed, or bloom+exact)
    - Periodic progress reporting via IPC
    - Atomic checkpoint saves
 
