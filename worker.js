@@ -5,6 +5,36 @@ const fs = require("fs");
 const path = require("path");
 const { performance } = require("perf_hooks");
 
+class BloomFilter {
+  constructor(sizeBits = 8_388_608, hashCount = 7) {
+    this.sizeBits = sizeBits;
+    this.hashCount = hashCount;
+    this.bytes = Buffer.alloc(Math.ceil(sizeBits / 8), 0);
+  }
+
+  hash(value, seed) {
+    const digest = crypto.createHash("sha256").update(`${seed}:${value}`).digest();
+    return digest.readUInt32BE(0) % this.sizeBits;
+  }
+
+  add(value) {
+    for (let i = 0; i < this.hashCount; i++) {
+      const bit = this.hash(value, i);
+      this.bytes[bit >> 3] |= (1 << (bit & 7));
+    }
+  }
+
+  has(value) {
+    for (let i = 0; i < this.hashCount; i++) {
+      const bit = this.hash(value, i);
+      if ((this.bytes[bit >> 3] & (1 << (bit & 7))) === 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
 class SimplePRNG {
   constructor(seed) {
     this.rngstate = seed;
@@ -248,10 +278,47 @@ function appendResult(runId, result) {
   fs.appendFileSync(resultsPath, JSON.stringify(result) + "\n");
 }
 
-function runWorker(config) {
-  const { runId, workerId, algo, startTs, endTs, runSeed, targetAddresses, telegramChatId, telegramSecret, checkpointIntervalMs = 5000 } = config;
+function loadTargets(config) {
+  const mode = config.targetMode || "set";
+  const inMemoryTargets = config.targetAddresses || {};
+  const exactSet = new Set(Object.keys(inMemoryTargets));
 
-  const targetSet = new Set(Object.keys(targetAddresses));
+  if (config.targetFile) {
+    const contents = fs.readFileSync(config.targetFile, "utf8");
+    for (const line of contents.split(/\r?\n/)) {
+      const value = line.trim();
+      if (value) exactSet.add(value);
+    }
+  }
+
+  if (mode === "bloom") {
+    const bloom = new BloomFilter(config.bloomSizeBits, config.bloomHashCount);
+    for (const address of exactSet) {
+      bloom.add(address);
+    }
+    return {
+      has(address) {
+        return bloom.has(address) && exactSet.has(address);
+      },
+      count: exactSet.size,
+      mode
+    };
+  }
+
+  return {
+    has(address) {
+      return exactSet.has(address);
+    },
+    count: exactSet.size,
+    mode: mode === "file" ? "file" : "set"
+  };
+}
+
+function runWorker(config) {
+  const { runId, workerId, algo, startTs, endTs, runSeed, telegramChatId, telegramSecret, checkpointIntervalMs = 5000, workerCount = 1 } = config;
+
+  const targets = loadTargets(config);
+  console.log(`[Worker ${workerId}] Loaded ${targets.count} targets using mode=${targets.mode}`);
   
   const checkpoint = loadCheckpoint(runId, workerId);
   let cursor = checkpoint ? checkpoint.cursor : 0;
@@ -267,6 +334,10 @@ function runWorker(config) {
   let lastProgressTime = startTime;
 
   const seededRng = new SeededRandom(runSeed + workerId);
+
+  if (cursor === 0) {
+    cursor = workerId;
+  }
 
   while (cursor < totalCursors) {
     const tsIdx = Math.floor(cursor / (jMax * iMax));
@@ -292,7 +363,7 @@ function runWorker(config) {
     try {
       const { privateKey, compressedAddress, uncompressedAddress } = generateBitcoinKeys(byteArray);
       
-      if (targetSet.has(compressedAddress) || targetSet.has(uncompressedAddress)) {
+      if (targets.has(compressedAddress) || targets.has(uncompressedAddress)) {
         const result = {
           address: compressedAddress,
           privateKey,
@@ -312,7 +383,7 @@ function runWorker(config) {
 
       const { privateKey: privateKey2, compressedAddress: compressedAddress2, uncompressedAddress: uncompressedAddress2 } = generateBitcoinKeys(byteArray2);
       
-      if (targetSet.has(compressedAddress2) || targetSet.has(uncompressedAddress2)) {
+      if (targets.has(compressedAddress2) || targets.has(uncompressedAddress2)) {
         const result = {
           address: compressedAddress2,
           privateKey: privateKey2,
@@ -330,9 +401,12 @@ function runWorker(config) {
         }
       }
     } catch (err) {
+      if (err && err.message !== "Invalid private key.") {
+        console.error(`[Worker ${workerId}] keygen error at cursor=${cursor}:`, err.message);
+      }
     }
 
-    cursor++;
+    cursor += workerCount;
     keysProcessed += 2;
 
     const now = performance.now();
