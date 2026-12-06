@@ -94,7 +94,9 @@ def run_cuda_worker(config):
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
 
-    store = CursorStore(run_id)
+    # CUDA key generation is not the CPU ArcFour search, so it must not mark
+    # the shared CPU day_cursor rows done. Resume state lives in its own file.
+    store = CursorStore(run_id, suffix="-cuda")
     try:
         store.seed_window(start_ts, end_ts, anchor_ts, direction, config.get('chunkCursors'))
         print(f"[CUDA Worker {worker_id}] Claiming contiguous days {direction} from anchor {anchor_ts}")

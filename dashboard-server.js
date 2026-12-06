@@ -51,13 +51,17 @@ function readWorkerFiles(runId) {
 function getRunStatus(runId) {
   const files = readWorkerFiles(runId);
   const cursor = readCursorSummary(runId);
-  if (!cursor) return files;
+  const workers = cursor ? files.workers.filter((worker) => worker.source === "cursor") : files.workers;
+  const avgKps = workers.reduce((sum, worker) => sum + (worker.kps || 0), 0);
+  if (!cursor) {
+    return { ...files, workers, avgKps };
+  }
 
   const keys = BigInt(cursor.checkedCursors) * 2n;
   return {
-    workers: files.workers,
+    workers,
     totalKeysProcessed: Number(keys),
-    avgKps: files.avgKps,
+    avgKps,
     avgProgress: cursor.progress,
     cursor,
   };

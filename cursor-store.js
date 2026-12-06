@@ -527,13 +527,14 @@ function readCursorState(runId, opts = {}) {
   }
 }
 
-function scanClaimedDays(store, options) {
+async function scanClaimedDays(store, options) {
   const workerId = options.workerId;
   const direction = normalizeDirection(options.direction);
   const anchorDay = options.anchorDay;
   const leaseMs = normalizeLease(options.leaseMs);
   const checkpointEvery = options.checkpointEvery;
   const checkpointIntervalMs = options.checkpointIntervalMs;
+  const yieldEvery = options.yieldEvery == null ? 256 : options.yieldEvery;
   const shouldStop = options.shouldStop;
   const onCursor = options.onCursor;
   const onCheckpoint = options.onCheckpoint;
@@ -543,6 +544,8 @@ function scanClaimedDays(store, options) {
   if (typeof onCursor !== "function") throw new Error("onCursor is required");
   if (!Number.isInteger(workerId)) throw new Error("workerId must be an integer");
   if (!Number.isInteger(anchorDay)) throw new Error("anchorDay must be an integer");
+
+  let sinceYield = 0;
 
   while (true) {
     const claim = store.claimNext({ workerId, direction, anchorDay, leaseMs });
@@ -571,6 +574,7 @@ function scanClaimedDays(store, options) {
 
       offset += 1;
       sinceCheckpoint += 1;
+      sinceYield += 1;
       const byCount = Number.isInteger(checkpointEvery) && checkpointEvery > 0 && sinceCheckpoint >= checkpointEvery;
       const byTime = Number.isInteger(checkpointIntervalMs) && checkpointIntervalMs > 0 && (Date.now() - lastCheckpointAt) >= checkpointIntervalMs;
       if (byCount || byTime) {
@@ -578,6 +582,10 @@ function scanClaimedDays(store, options) {
         if (onCheckpoint) onCheckpoint(claim, offset);
         sinceCheckpoint = 0;
         lastCheckpointAt = Date.now();
+      }
+      if (Number.isInteger(yieldEvery) && yieldEvery > 0 && sinceYield >= yieldEvery) {
+        sinceYield = 0;
+        await new Promise((resolve) => setImmediate(resolve));
       }
     }
 

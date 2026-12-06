@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { runWorker } = require("../worker");
+const { runWorker, positionSeed } = require("../worker");
 const { app } = require("../dashboard-server");
 const {
   DAY_MS,
@@ -12,13 +12,14 @@ const {
   decodeOffset,
   openCursorStore,
   readCursorState,
+  scanClaimedDays,
 } = require("../cursor-store");
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "randstorm-cursor-"));
 }
 
-test("crash mid-day resumes at checked_offset and skips completed days", () => {
+test("crash mid-day resumes at checked_offset and skips completed days", async () => {
   const stateDir = tempDir();
   const runId = "crash-resume";
   const ranges = [
@@ -44,7 +45,7 @@ test("crash mid-day resumes at checked_offset and skips completed days", () => {
   };
 
   const first = [];
-  assert.throws(
+  await assert.rejects(
     () => runWorker({
       ...base,
       onCursor(pos) {
@@ -72,7 +73,7 @@ test("crash mid-day resumes at checked_offset and skips completed days", () => {
   readOnly.close();
 
   const resumed = [];
-  const result = runWorker({
+  const result = await runWorker({
     ...base,
     onCursor(pos) {
       resumed.push([pos.day, pos.offset]);
@@ -95,10 +96,10 @@ test("crash mid-day resumes at checked_offset and skips completed days", () => {
   assert.equal(finished.progress, 100);
 });
 
-test("pause leaves the day in progress and resume continues at that offset", () => {
+test("pause leaves the day in progress and resume continues at that offset", async () => {
   const stateDir = tempDir();
   let seen = 0;
-  const paused = runWorker({
+  const paused = await runWorker({
     runId: "pause-resume",
     workerId: 2,
     algo: 0,
@@ -120,7 +121,7 @@ test("pause leaves the day in progress and resume continues at that offset", () 
   assert.deepEqual(paused, { stopped: true, day: 0, offset: 3 });
 
   const resumed = [];
-  const done = runWorker({
+  const done = await runWorker({
     runId: "pause-resume",
     workerId: 2,
     algo: 0,
@@ -140,6 +141,39 @@ test("pause leaves the day in progress and resume continues at that offset", () 
   });
   assert.deepEqual(done, { completed: true });
   assert.deepEqual(resumed, [3, 4, 5]);
+});
+
+test("position seed depends on the cursor, not which worker claimed it", () => {
+  assert.equal(positionSeed(7, 2, 40), positionSeed(7, 2, 40));
+  assert.notEqual(positionSeed(7, 2, 40), positionSeed(7, 2, 41));
+  assert.notEqual(positionSeed(7, 2, 40), positionSeed(8, 2, 40));
+});
+
+test("scan yields so a stop requested on the event loop is observed", async () => {
+  const stateDir = tempDir();
+  const store = openCursorStore("yield-stop", { stateDir });
+  store.seedRanges([{ day: 0, startOffset: 0, endOffset: 100 }]);
+  let stop = false;
+  setImmediate(() => {
+    stop = true;
+  });
+  try {
+    const result = await scanClaimedDays(store, {
+      workerId: 1,
+      direction: "forward",
+      anchorDay: 0,
+      leaseMs: 1000,
+      yieldEvery: 1,
+      checkpointEvery: 1000,
+      checkpointIntervalMs: 60_000,
+      shouldStop: () => stop,
+      onCursor() {},
+    });
+    assert.equal(result.stopped, true);
+    assert.ok(result.offset < 100);
+  } finally {
+    store.close();
+  }
 });
 
 test("claims walk forward or backward from the anchor and do not reset done days", () => {
@@ -253,6 +287,20 @@ test("cursor route exposes read-only progress for the dashboard", async () => {
   store.markDone(claim.day, claim.start_offset, 1);
   store.close();
 
+  fs.writeFileSync(path.join(stateDir, `run-${runId}-worker-9.json`), JSON.stringify({
+    workerId: 9,
+    keysProcessed: 999,
+    kps: 50,
+    progress: 1,
+  }));
+  fs.writeFileSync(path.join(stateDir, `run-${runId}-worker-2.json`), JSON.stringify({
+    source: "cursor",
+    workerId: 2,
+    keysProcessed: 12,
+    kps: 3.5,
+    progress: 75,
+  }));
+
   const server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   try {
@@ -269,6 +317,8 @@ test("cursor route exposes read-only progress for the dashboard", async () => {
     const status = await statusRes.json();
     assert.equal(status.avgProgress, cursor.progress);
     assert.equal(status.cursor.doneCount, 1);
+    assert.equal(status.avgKps, 3.5);
+    assert.deepEqual(status.workers.map((worker) => worker.workerId), [2]);
 
     const missing = await fetch(`http://127.0.0.1:${port}/api/runs/missing-run/cursor`);
     assert.equal(missing.status, 404);
@@ -281,5 +331,7 @@ test("cursor route exposes read-only progress for the dashboard", async () => {
     for (const suffix of ["", "-wal", "-shm"]) {
       fs.rmSync(path.join(stateDir, `run-${runId}.sqlite${suffix}`), { force: true });
     }
+    fs.rmSync(path.join(stateDir, `run-${runId}-worker-9.json`), { force: true });
+    fs.rmSync(path.join(stateDir, `run-${runId}-worker-2.json`), { force: true });
   }
 });

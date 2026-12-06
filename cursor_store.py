@@ -61,13 +61,15 @@ def cursor_index(day, offset):
 
 
 class CursorStore:
-    def __init__(self, run_id, state_dir="state", now=None):
+    def __init__(self, run_id, state_dir="state", now=None, suffix=""):
         if not run_id or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for ch in run_id):
             raise ValueError("runId must be a non-empty file-safe token")
+        if suffix and (not suffix.startswith("-") or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" for ch in suffix[1:])):
+            raise ValueError("suffix must be a file-safe token starting with '-'")
         self.run_id = run_id
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.file = self.state_dir / f"run-{run_id}.sqlite"
+        self.file = self.state_dir / f"run-{run_id}{suffix}.sqlite"
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.conn = sqlite3.connect(self.file, timeout=5, isolation_level=None)
         self.conn.row_factory = sqlite3.Row

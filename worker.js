@@ -326,7 +326,27 @@ function emitMatch(byteArray, currentSeed, pos, config, targets) {
   }
 }
 
-function searchAt(pos, config, targets, seededRng) {
+function positionSeed(runSeed, day, offset) {
+  const mixed = (BigInt(runSeed || 0) ^ (BigInt(day) << 32n) ^ BigInt(offset)) & 0xffffffffn;
+  return Number(mixed);
+}
+
+function saveWorkerTelemetry(config, fields) {
+  const stateDir = config.stateDir || "state";
+  fs.mkdirSync(stateDir, { recursive: true });
+  const file = path.join(stateDir, `run-${config.runId}-worker-${config.workerId}.json`);
+  const temp = `${file}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify({
+    source: "cursor",
+    workerId: config.workerId,
+    ...fields,
+    lastUpdate: new Date().toISOString(),
+  }, null, 2));
+  fs.renameSync(temp, file);
+}
+
+function searchAt(pos, config, targets) {
+  const seededRng = new SeededRandom(positionSeed(config.runSeed || 0, pos.day, pos.offset));
   const currentSeed = seededRng.range(config.startTs, config.endTs);
   const rng = new RNG();
   const byteArray = new Array(32);
@@ -354,7 +374,7 @@ function searchAt(pos, config, targets, seededRng) {
   return 2;
 }
 
-function runWorker(config) {
+async function runWorker(config) {
   const direction = normalizeDirection(config.direction);
   const anchorTs = config.anchorTs ?? config.startTs;
   const quiet = typeof config.onCursor === "function";
@@ -393,13 +413,12 @@ function runWorker(config) {
       console.log(`[Worker ${config.workerId}] Claiming contiguous days ${direction} from anchor ${anchorTs}`);
     }
 
-    const seededRng = new SeededRandom((config.runSeed || 0) + config.workerId);
     const anchorDay = anchorDayIndex(config.startTs, config.endTs, anchorTs);
     const started = performance.now();
     let keysProcessed = 0;
     let lastLog = started;
 
-    const result = scanClaimedDays(store, {
+    const result = await scanClaimedDays(store, {
       workerId: config.workerId,
       direction,
       anchorDay,
@@ -407,6 +426,7 @@ function runWorker(config) {
       startTs: config.startTs,
       checkpointEvery: config.checkpointEvery,
       checkpointIntervalMs: config.checkpointIntervalMs ?? 5000,
+      yieldEvery: config.yieldEvery,
       shouldStop: () => flags.stop || (config.shouldStop && config.shouldStop()),
       onClaim(claim) {
         if (quiet) return;
@@ -414,13 +434,20 @@ function runWorker(config) {
         console.log(
           `[Worker ${config.workerId}] ${resuming ? "Resuming" : "Claimed"} day ${claim.day} at offset ${claim.checked_offset}/${claim.end_offset}`
         );
+        saveWorkerTelemetry(config, {
+          day: claim.day,
+          offset: claim.checked_offset,
+          keysProcessed,
+          kps: 0,
+          progress: store.readSummary().progress,
+        });
       },
       onCursor(pos) {
         if (quiet) {
           config.onCursor(pos);
           return;
         }
-        keysProcessed += searchAt(pos, config, targets, seededRng);
+        keysProcessed += searchAt(pos, config, targets);
         const now = performance.now();
         if (now - lastLog > 10000) {
           const elapsed = (now - started) / 1000;
@@ -435,6 +462,13 @@ function runWorker(config) {
         const elapsed = (performance.now() - started) / 1000;
         const kps = elapsed > 0 ? keysProcessed / elapsed : 0;
         console.log(`[Worker ${config.workerId}] day ${claim.day} offset ${offset} | run ${summary.progress.toFixed(2)}%`);
+        saveWorkerTelemetry(config, {
+          day: claim.day,
+          offset,
+          keysProcessed,
+          kps,
+          progress: summary.progress,
+        });
         if (process.send) {
           process.send({
             type: "progress",
@@ -475,12 +509,10 @@ function runWorker(config) {
 }
 
 if (require.main === module) {
-  try {
-    runWorker(JSON.parse(process.argv[2]));
-  } catch (err) {
+  runWorker(JSON.parse(process.argv[2])).catch((err) => {
     console.error(err && err.stack ? err.stack : err);
     process.exit(1);
-  }
+  });
 }
 
-module.exports = { runWorker };
+module.exports = { runWorker, positionSeed };
