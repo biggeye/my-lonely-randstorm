@@ -4,6 +4,12 @@ const bs58check = require("bs58check");
 const fs = require("fs");
 const path = require("path");
 const { performance } = require("perf_hooks");
+const {
+  openCursorStore,
+  scanClaimedDays,
+  anchorDayIndex,
+  normalizeDirection,
+} = require("./cursor-store");
 
 class BloomFilter {
   constructor(sizeBits = 8_388_608, hashCount = 7) {
@@ -250,25 +256,6 @@ function generateBitcoinKeys(byteArray) {
   };
 }
 
-function loadCheckpoint(runId, workerId) {
-  const checkpointPath = path.join("state", `run-${runId}-worker-${workerId}.json`);
-  if (fs.existsSync(checkpointPath)) {
-    return JSON.parse(fs.readFileSync(checkpointPath, "utf8"));
-  }
-  return null;
-}
-
-function saveCheckpoint(runId, workerId, checkpoint) {
-  const stateDir = "state";
-  if (!fs.existsSync(stateDir)) {
-    fs.mkdirSync(stateDir, { recursive: true });
-  }
-  const checkpointPath = path.join(stateDir, `run-${runId}-worker-${workerId}.json`);
-  const tempPath = checkpointPath + ".tmp";
-  fs.writeFileSync(tempPath, JSON.stringify(checkpoint, null, 2));
-  fs.renameSync(tempPath, checkpointPath);
-}
-
 function appendResult(runId, result) {
   const resultsDir = "results";
   if (!fs.existsSync(resultsDir)) {
@@ -314,166 +301,186 @@ function loadTargets(config) {
   };
 }
 
+function emitMatch(byteArray, currentSeed, pos, config, targets) {
+  const { privateKey, compressedAddress, uncompressedAddress } = generateBitcoinKeys(byteArray);
+  if (!targets.has(compressedAddress) && !targets.has(uncompressedAddress)) return;
+
+  const result = {
+    address: compressedAddress,
+    privateKey,
+    timestamp: currentSeed,
+    cursor: pos.globalCursor,
+    day: pos.day,
+    offset: pos.offset,
+    workerId: config.workerId,
+    foundAt: new Date().toISOString(),
+  };
+  appendResult(config.runId, result);
+  console.log(`[Worker ${config.workerId}] Match found: ${compressedAddress}`);
+
+  if (config.telegramChatId && config.telegramSecret) {
+    const axios = require("axios");
+    axios
+      .get(`https://api.telegram.org/bot${config.telegramChatId}:${config.telegramSecret}/sendMessage?chat_id=${config.telegramChatId}&text=${JSON.stringify(result)}`)
+      .catch(console.error);
+  }
+}
+
+function searchAt(pos, config, targets, seededRng) {
+  const currentSeed = seededRng.range(config.startTs, config.endTs);
+  const rng = new RNG();
+  const byteArray = new Array(32);
+  rng.getBytes(
+    byteArray,
+    (pos.iIdx + 1) % 5 === 0,
+    config.algo,
+    currentSeed,
+    pos.timestamp,
+    pos.timestamp + pos.jIdx,
+    seededRng
+  );
+
+  const byteArray2 = [...byteArray];
+  byteArray2[31] = byteArray2[31] + 1;
+
+  try {
+    emitMatch(byteArray, currentSeed, pos, config, targets);
+    emitMatch(byteArray2, currentSeed, pos, config, targets);
+  } catch (err) {
+    if (err && err.message !== "Invalid private key.") {
+      console.error(`[Worker ${config.workerId}] keygen error at day=${pos.day} offset=${pos.offset}:`, err.message);
+    }
+  }
+  return 2;
+}
+
 function runWorker(config) {
-  const { runId, workerId, algo, startTs, endTs, runSeed, telegramChatId, telegramSecret, checkpointIntervalMs = 5000, workerCount = 1 } = config;
+  const direction = normalizeDirection(config.direction);
+  const anchorTs = config.anchorTs ?? config.startTs;
+  const quiet = typeof config.onCursor === "function";
+  const store = openCursorStore(config.runId, { stateDir: config.stateDir });
+  const flags = { stop: false };
+  let detachSignals = () => {};
 
-  const targets = loadTargets(config);
-  console.log(`[Worker ${workerId}] Loaded ${targets.count} targets using mode=${targets.mode}`);
-  
-  const checkpoint = loadCheckpoint(runId, workerId);
-  let cursor = checkpoint ? checkpoint.cursor : 0;
-  let keysProcessed = checkpoint ? checkpoint.keysProcessed : 0;
-
-  const totalTs = endTs - startTs;
-  const jMax = 30000;
-  const iMax = 11;
-  const totalCursors = totalTs * jMax * iMax;
-
-  const startTime = performance.now();
-  let lastCheckpointTime = startTime;
-  let lastProgressTime = startTime;
-
-  const seededRng = new SeededRandom(runSeed + workerId);
-
-  if (cursor === 0) {
-    cursor = workerId;
+  if (config.handleSignals !== false && require.main === module) {
+    const onStop = () => {
+      flags.stop = true;
+    };
+    process.on("SIGTERM", onStop);
+    process.on("SIGINT", onStop);
+    detachSignals = () => {
+      process.off("SIGTERM", onStop);
+      process.off("SIGINT", onStop);
+    };
   }
 
-  while (cursor < totalCursors) {
-    const tsIdx = Math.floor(cursor / (jMax * iMax));
-    const remainder = cursor % (jMax * iMax);
-    const jIdx = Math.floor(remainder / iMax);
-    const iIdx = remainder % iMax;
-
-    if (tsIdx >= totalTs) break;
-
-    const timestamp = startTs + tsIdx;
-    const currentSeed = seededRng.range(startTs, endTs);
-    const randomSeedTime = timestamp;
-    let randomSeedTime2 = timestamp + jIdx;
-
-    const rng = new RNG();
-
-    const byteArray = new Array(32);
-    rng.getBytes(byteArray, (iIdx + 1) % 5 === 0, algo, currentSeed, randomSeedTime, randomSeedTime2, seededRng);
-
-    const byteArray2 = [...byteArray];
-    byteArray2[31] = byteArray2[31] + 1;
-
-    try {
-      const { privateKey, compressedAddress, uncompressedAddress } = generateBitcoinKeys(byteArray);
-      
-      if (targets.has(compressedAddress) || targets.has(uncompressedAddress)) {
-        const result = {
-          address: compressedAddress,
-          privateKey,
-          timestamp: currentSeed,
-          cursor,
-          workerId,
-          foundAt: new Date().toISOString()
-        };
-        appendResult(runId, result);
-        console.log(`[Worker ${workerId}] Match found: ${compressedAddress}`);
-
-        if (telegramChatId && telegramSecret) {
-          const axios = require("axios");
-          axios.get(`https://api.telegram.org/bot${telegramChatId}:${telegramSecret}/sendMessage?chat_id=${telegramChatId}&text=${JSON.stringify(result)}`).catch(console.error);
-        }
-      }
-
-      const { privateKey: privateKey2, compressedAddress: compressedAddress2, uncompressedAddress: uncompressedAddress2 } = generateBitcoinKeys(byteArray2);
-      
-      if (targets.has(compressedAddress2) || targets.has(uncompressedAddress2)) {
-        const result = {
-          address: compressedAddress2,
-          privateKey: privateKey2,
-          timestamp: currentSeed,
-          cursor,
-          workerId,
-          foundAt: new Date().toISOString()
-        };
-        appendResult(runId, result);
-        console.log(`[Worker ${workerId}] Match found: ${compressedAddress2}`);
-
-        if (telegramChatId && telegramSecret) {
-          const axios = require("axios");
-          axios.get(`https://api.telegram.org/bot${telegramChatId}:${telegramSecret}/sendMessage?chat_id=${telegramChatId}&text=${JSON.stringify(result)}`).catch(console.error);
-        }
-      }
-    } catch (err) {
-      if (err && err.message !== "Invalid private key.") {
-        console.error(`[Worker ${workerId}] keygen error at cursor=${cursor}:`, err.message);
-      }
-    }
-
-    cursor += workerCount;
-    keysProcessed += 2;
-
-    const now = performance.now();
-    
-    if (now - lastProgressTime > 10000) {
-      const elapsed = (now - startTime) / 1000;
-      const kps = keysProcessed / elapsed;
-      const progress = (cursor / totalCursors) * 100;
-      console.log(`[Worker ${workerId}] Progress: ${progress.toFixed(2)}% | Keys: ${keysProcessed} | KPS: ${kps.toFixed(2)}`);
-      lastProgressTime = now;
-    }
-
-    if (now - lastCheckpointTime > checkpointIntervalMs) {
-      const elapsed = (now - startTime) / 1000;
-      const kps = keysProcessed / elapsed;
-      saveCheckpoint(runId, workerId, {
-        cursor,
-        keysProcessed,
-        kps,
-        lastUpdate: new Date().toISOString(),
-        currentTs: timestamp,
-        algo,
-        progress: (cursor / totalCursors) * 100
+  try {
+    if (Array.isArray(config.ranges)) {
+      store.seedRanges(config.ranges);
+    } else {
+      store.seedWindow({
+        startTs: config.startTs,
+        endTs: config.endTs,
+        anchorTs,
+        direction,
+        chunkCursors: config.chunkCursors,
       });
-      lastCheckpointTime = now;
-      
-      if (process.send) {
-        process.send({
-          type: "progress",
-          workerId,
-          cursor,
-          keysProcessed,
-          kps,
-          progress: (cursor / totalCursors) * 100
-        });
-      }
     }
-  }
 
-  const elapsed = (performance.now() - startTime) / 1000;
-  const kps = keysProcessed / elapsed;
-  saveCheckpoint(runId, workerId, {
-    cursor,
-    keysProcessed,
-    kps,
-    lastUpdate: new Date().toISOString(),
-    currentTs: endTs,
-    algo,
-    progress: 100,
-    completed: true
-  });
+    const targets = quiet ? null : loadTargets(config);
+    if (!quiet) {
+      console.log(`[Worker ${config.workerId}] Loaded ${targets.count} targets using mode=${targets.mode}`);
+      console.log(`[Worker ${config.workerId}] Claiming contiguous days ${direction} from anchor ${anchorTs}`);
+    }
 
-  console.log(`[Worker ${workerId}] Completed. Total keys: ${keysProcessed}, KPS: ${kps.toFixed(2)}`);
-  
-  if (process.send) {
-    process.send({
-      type: "completed",
-      workerId,
-      keysProcessed,
-      kps
+    const seededRng = new SeededRandom((config.runSeed || 0) + config.workerId);
+    const anchorDay = anchorDayIndex(config.startTs, config.endTs, anchorTs);
+    const started = performance.now();
+    let keysProcessed = 0;
+    let lastLog = started;
+
+    const result = scanClaimedDays(store, {
+      workerId: config.workerId,
+      direction,
+      anchorDay,
+      leaseMs: config.leaseMs,
+      startTs: config.startTs,
+      checkpointEvery: config.checkpointEvery,
+      checkpointIntervalMs: config.checkpointIntervalMs ?? 5000,
+      shouldStop: () => flags.stop || (config.shouldStop && config.shouldStop()),
+      onClaim(claim) {
+        if (quiet) return;
+        const resuming = claim.checked_offset > claim.start_offset;
+        console.log(
+          `[Worker ${config.workerId}] ${resuming ? "Resuming" : "Claimed"} day ${claim.day} at offset ${claim.checked_offset}/${claim.end_offset}`
+        );
+      },
+      onCursor(pos) {
+        if (quiet) {
+          config.onCursor(pos);
+          return;
+        }
+        keysProcessed += searchAt(pos, config, targets, seededRng);
+        const now = performance.now();
+        if (now - lastLog > 10000) {
+          const elapsed = (now - started) / 1000;
+          const kps = elapsed > 0 ? keysProcessed / elapsed : 0;
+          console.log(`[Worker ${config.workerId}] Keys: ${keysProcessed} | KPS: ${kps.toFixed(2)} | day ${pos.day} offset ${pos.offset}`);
+          lastLog = now;
+        }
+      },
+      onCheckpoint(claim, offset) {
+        if (quiet) return;
+        const summary = store.readSummary();
+        const elapsed = (performance.now() - started) / 1000;
+        const kps = elapsed > 0 ? keysProcessed / elapsed : 0;
+        console.log(`[Worker ${config.workerId}] day ${claim.day} offset ${offset} | run ${summary.progress.toFixed(2)}%`);
+        if (process.send) {
+          process.send({
+            type: "progress",
+            workerId: config.workerId,
+            day: claim.day,
+            offset,
+            keysProcessed,
+            kps,
+            progress: summary.progress,
+          });
+        }
+      },
     });
+
+    if (result.stopped) {
+      if (!quiet) {
+        console.log(`[Worker ${config.workerId}] Paused at day ${result.day} offset ${result.offset}`);
+      }
+      if (process.send) {
+        process.send({ type: "paused", workerId: config.workerId, day: result.day, offset: result.offset });
+      }
+      return result;
+    }
+
+    const elapsed = (performance.now() - started) / 1000;
+    const kps = elapsed > 0 ? keysProcessed / elapsed : 0;
+    if (!quiet) {
+      console.log(`[Worker ${config.workerId}] Completed. Total keys: ${keysProcessed}, KPS: ${kps.toFixed(2)}`);
+    }
+    if (process.send) {
+      process.send({ type: "completed", workerId: config.workerId, keysProcessed, kps });
+    }
+    return result;
+  } finally {
+    detachSignals();
+    store.close();
   }
 }
 
 if (require.main === module) {
-  const config = JSON.parse(process.argv[2]);
-  runWorker(config);
+  try {
+    runWorker(JSON.parse(process.argv[2]));
+  } catch (err) {
+    console.error(err && err.stack ? err.stack : err);
+    process.exit(1);
+  }
 }
 
 module.exports = { runWorker };

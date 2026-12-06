@@ -2,6 +2,7 @@ const express = require("express");
 const fs = require("fs");
 const path = require("path");
 const cors = require("cors");
+const { readCursorState, readCursorSummary } = require("./cursor-store");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -23,27 +24,42 @@ function getAllRuns() {
   }).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 }
 
-function getRunStatus(runId) {
+function readWorkerFiles(runId) {
   const stateDir = "state";
   if (!fs.existsSync(stateDir)) {
     return { workers: [], totalKeysProcessed: 0, avgKps: 0, avgProgress: 0 };
   }
-  
-  const files = fs.readdirSync(stateDir).filter(f => f.startsWith(`run-${runId}-worker-`) && f.endsWith(".json"));
+
+  const files = fs.readdirSync(stateDir).filter(f => f.startsWith(`run-${runId}-worker-`) && f.endsWith(".json") && !f.endsWith(".tmp"));
   const workers = files.map(f => {
     const content = fs.readFileSync(path.join(stateDir, f), "utf8");
     return JSON.parse(content);
   });
-  
+
   const totalKeysProcessed = workers.reduce((sum, w) => sum + (w.keysProcessed || 0), 0);
   const avgKps = workers.reduce((sum, w) => sum + (w.kps || 0), 0);
   const avgProgress = workers.length > 0 ? workers.reduce((sum, w) => sum + (w.progress || 0), 0) / workers.length : 0;
-  
+
   return {
     workers,
     totalKeysProcessed,
     avgKps,
     avgProgress
+  };
+}
+
+function getRunStatus(runId) {
+  const files = readWorkerFiles(runId);
+  const cursor = readCursorSummary(runId);
+  if (!cursor) return files;
+
+  const keys = BigInt(cursor.checkedCursors) * 2n;
+  return {
+    workers: files.workers,
+    totalKeysProcessed: Number(keys),
+    avgKps: files.avgKps,
+    avgProgress: cursor.progress,
+    cursor,
   };
 }
 
@@ -93,7 +109,21 @@ app.get("/api/runs/:runId/status", (req, res) => {
   try {
     const { runId } = req.params;
     const status = getRunStatus(runId);
+    res.set("Cache-Control", "no-store");
     res.json(status);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get("/api/runs/:runId/cursor", (req, res) => {
+  try {
+    const snapshot = readCursorState(req.params.runId);
+    if (!snapshot) {
+      return res.status(404).json({ error: "Cursor store not found" });
+    }
+    res.set("Cache-Control", "no-store");
+    res.json(snapshot);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -136,7 +166,11 @@ app.get("/api/metrics", (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Dashboard server running on http://localhost:${PORT}`);
-  console.log(`View dashboard at http://localhost:${PORT}/dashboard.html`);
-});
+if (require.main === module) {
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Dashboard server running on http://0.0.0.0:${PORT}`);
+    console.log(`View dashboard at http://localhost:${PORT}/dashboard.html`);
+  });
+}
+
+module.exports = { app, getRunStatus };
