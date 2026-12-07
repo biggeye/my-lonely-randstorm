@@ -1,9 +1,11 @@
 const { fork, spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { resolveScanWindow } = require("./scan-window");
 
 class SupervisorCuda {
   constructor(config) {
+    this.scan = resolveScanWindow(config);
     this.config = config;
     this.workers = [];
     this.workerProcesses = [];
@@ -20,6 +22,8 @@ class SupervisorCuda {
     fs.writeFileSync(manifestPath, JSON.stringify({
       runId: this.runId,
       algo: this.config.algo,
+      direction: this.scan.direction,
+      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
       workerCount: this.config.workerCount,
@@ -49,6 +53,9 @@ class SupervisorCuda {
     const gpuWorkers = this.config.cudaWorkerCount || 0;
     
     console.log(`Starting run ${this.runId} with ${cpuWorkers} CPU workers and ${gpuWorkers} GPU workers`);
+    console.log(
+      `Scan ${this.scan.direction} from anchor ${this.scan.anchorTs} (${new Date(this.scan.anchorTs).toISOString()}) range=[${this.scan.startTs}, ${this.scan.endTs}) (${this.scan.windowMs} ms)`
+    );
     
     for (let i = 0; i < cpuWorkers; i++) {
       this.startCpuWorker(i);
@@ -74,9 +81,12 @@ class SupervisorCuda {
       runId: this.runId,
       workerId,
       algo: this.config.algo,
+      direction: this.scan.direction,
+      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
       runSeed: this.config.runSeed,
+      workerCount: this.config.workerCount || 1,
       targetAddresses: this.config.targetAddresses,
       telegramChatId: this.config.telegramChatId,
       telegramSecret: this.config.telegramSecret,
@@ -112,6 +122,8 @@ class SupervisorCuda {
       runId: this.runId,
       workerId,
       algo: this.config.algo,
+      direction: this.scan.direction,
+      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
       runSeed: this.config.runSeed,

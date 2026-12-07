@@ -23,6 +23,7 @@
   "license": "MIT",
   "scripts": {
     "start": "node supervisor.js config.example.json",
+    "start:friend": "node supervisor.js config.friend.json",
     "start:gpu": "node supervisor-cuda.js config-gpu.example.json",
     "dashboard": "node dashboard-server.js",
     "legacy": "concurrently \"node index.js 0 1733259991530 1733269991529\" \"node index.js 1 1733259991530 1733269991529\" \"node index.js 2 1733259991530 1733269991529\""

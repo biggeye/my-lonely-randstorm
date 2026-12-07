@@ -4,6 +4,7 @@ const bs58check = require("bs58check");
 const fs = require("fs");
 const path = require("path");
 const { performance } = require("perf_hooks");
+const { resolveScanWindow, timestampAt } = require("./scan-window");
 
 class BloomFilter {
   constructor(sizeBits = 8_388_608, hashCount = 7) {
@@ -315,10 +316,13 @@ function loadTargets(config) {
 }
 
 function runWorker(config) {
-  const { runId, workerId, algo, startTs, endTs, runSeed, telegramChatId, telegramSecret, checkpointIntervalMs = 5000, workerCount = 1 } = config;
+  const scan = resolveScanWindow(config);
+  const { direction, startTs, endTs } = scan;
+  const { runId, workerId, algo, runSeed, telegramChatId, telegramSecret, checkpointIntervalMs = 5000, workerCount = 1 } = config;
 
   const targets = loadTargets(config);
   console.log(`[Worker ${workerId}] Loaded ${targets.count} targets using mode=${targets.mode}`);
+  console.log(`[Worker ${workerId}] direction=${direction} anchor=${scan.anchorTs} range=[${startTs}, ${endTs})`);
   
   const checkpoint = loadCheckpoint(runId, workerId);
   let cursor = checkpoint ? checkpoint.cursor : 0;
@@ -347,7 +351,7 @@ function runWorker(config) {
 
     if (tsIdx >= totalTs) break;
 
-    const timestamp = startTs + tsIdx;
+    const timestamp = timestampAt(scan, tsIdx);
     const currentSeed = seededRng.range(startTs, endTs);
     const randomSeedTime = timestamp;
     let randomSeedTime2 = timestamp + jIdx;
@@ -428,6 +432,7 @@ function runWorker(config) {
         kps,
         lastUpdate: new Date().toISOString(),
         currentTs: timestamp,
+        direction,
         algo,
         progress: (cursor / totalCursors) * 100
       });
@@ -453,7 +458,8 @@ function runWorker(config) {
     keysProcessed,
     kps,
     lastUpdate: new Date().toISOString(),
-    currentTs: endTs,
+    currentTs: direction === "backward" ? startTs : endTs,
+    direction,
     algo,
     progress: 100,
     completed: true

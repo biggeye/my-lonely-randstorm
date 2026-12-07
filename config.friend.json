@@ -1,0 +1,22 @@
+{
+  "comment": "Friend lost-key target 1LdRcdxfbSnmCYYNdeYpUnztiYzVfBEQeC. direction backward: the first timestamp is anchorTs 1299024000000 (2011-03-02T00:00:00.000Z, which is endTs - 1), then earlier milliseconds down to startTs 1299014000001 (2011-03-01T21:13:20.001Z, a 10000000 ms window). March 2, 2011 is the early edge of the Randstorm/BitcoinJS era (~2011-2015); scanning backward leaves that era quickly. To look further back, lower startTs and keep endTs = anchorTs + 1. This repo is public; copy this file to git-ignored config.local.json to keep a target off the remote. algo 0 is randomv8. Run with: node supervisor.js config.friend.json",
+  "runId": "friend-1LdRcd-20110302-backward",
+  "algo": 0,
+  "direction": "backward",
+  "anchorTs": 1299024000000,
+  "startTs": 1299014000001,
+  "endTs": 1299024000001,
+  "workerCount": 2,
+  "cudaWorkerCount": 0,
+  "runSeed": 20110302,
+  "targetMode": "set",
+  "targetFile": "",
+  "bloomSizeBits": 8388608,
+  "bloomHashCount": 7,
+  "targetAddresses": {
+    "1LdRcdxfbSnmCYYNdeYpUnztiYzVfBEQeC": true
+  },
+  "telegramChatId": "",
+  "telegramSecret": "",
+  "checkpointIntervalMs": 5000
+}

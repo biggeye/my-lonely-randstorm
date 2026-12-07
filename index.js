@@ -4,6 +4,7 @@ const bs58check = require("bs58check");
 const fs = require("fs");
 const axios = require("axios");
 const { performance } = require("perf_hooks");
+const { resolveScanWindow } = require("./scan-window");
 const args = process.argv.slice(2);
 
 console.log("Arguments passed:", args);
@@ -267,7 +268,27 @@ const foundKeys = [];
 const startTime = performance.now();
 let count = 0;
 
-for (let timestamp = startTimeStamp; timestamp < endTimeStamp; timestamp++) {
+let scan;
+try {
+  scan = resolveScanWindow({
+    direction: args[3] || "forward",
+    startTs: startTimeStamp,
+    endTs: endTimeStamp,
+  });
+} catch (err) {
+  console.error(err.message);
+  process.exit(1);
+}
+
+console.log(
+  `Legacy scan ${scan.direction} anchor ${scan.anchorTs} range [${scan.startTs}, ${scan.endTs})`
+);
+
+for (
+  let timestamp = scan.direction === "backward" ? scan.endTs - 1 : scan.startTs;
+  scan.direction === "backward" ? timestamp >= scan.startTs : timestamp < scan.endTs;
+  timestamp += scan.direction === "backward" ? -1 : 1
+) {
   // Seeding with an old random value, as we're unsure which seed was used by the JavaScript engine.
   // It's entirely dependent on luck, as the sequence is deterministic and regenerates the same sequence.
 

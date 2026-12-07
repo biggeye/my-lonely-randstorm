@@ -1,9 +1,11 @@
 const { fork } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const { resolveScanWindow } = require("./scan-window");
 
 class Supervisor {
   constructor(config) {
+    this.scan = resolveScanWindow(config);
     this.config = config;
     this.workers = [];
     this.workerProcesses = [];
@@ -20,6 +22,8 @@ class Supervisor {
     fs.writeFileSync(manifestPath, JSON.stringify({
       runId: this.runId,
       algo: this.config.algo,
+      direction: this.scan.direction,
+      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
       workerCount: this.config.workerCount,
@@ -45,6 +49,9 @@ class Supervisor {
 
   start() {
     console.log(`Starting run ${this.runId} with ${this.config.workerCount} workers`);
+    console.log(
+      `Scan ${this.scan.direction} from anchor ${this.scan.anchorTs} (${new Date(this.scan.anchorTs).toISOString()}) range=[${this.scan.startTs}, ${this.scan.endTs}) (${this.scan.windowMs} ms)`
+    );
     
     for (let i = 0; i < this.config.workerCount; i++) {
       this.startWorker(i);
@@ -66,6 +73,8 @@ class Supervisor {
       runId: this.runId,
       workerId,
       algo: this.config.algo,
+      direction: this.scan.direction,
+      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
       runSeed: this.config.runSeed,

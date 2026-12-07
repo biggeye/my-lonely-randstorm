@@ -128,3 +128,6 @@ dist
 .yarn/build-state.yml
 .yarn/install-state.gz
 .pnp.*
+
+# Local scan config. Copy config.friend.json here to keep a target off the public repo.
+config.local.json

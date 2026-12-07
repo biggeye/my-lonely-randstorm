@@ -86,15 +86,46 @@ def generate_private_key_bytes(cursor, run_seed, algo):
     
     return bytes(byte_array)
 
+def resolve_direction(config):
+    """Match scan-window.js: half-open [startTs, endTs), backward from endTs-1."""
+    direction = config.get("direction") or "forward"
+    if direction not in ("forward", "backward"):
+        raise ValueError(f'direction must be "forward" or "backward" (got {direction!r})')
+    start_ts = config["startTs"]
+    end_ts = config["endTs"]
+    if not isinstance(start_ts, int) or not isinstance(end_ts, int) or end_ts <= start_ts:
+        raise ValueError(
+            "startTs must be an integer less than endTs. "
+            "Backward scans [startTs, endTs) from endTs-1 down to startTs."
+        )
+    first = (end_ts - 1) if direction == "backward" else start_ts
+    anchor = config.get("anchorTs")
+    if anchor is not None and anchor != first:
+        raise ValueError(
+            f'anchorTs ({anchor}) must equal the first timestamp scanned ({first}) for direction "{direction}".'
+        )
+    return direction, start_ts, end_ts, first
+
+def timestamp_at(start_ts, end_ts, ts_idx, direction):
+    if direction == "backward":
+        return (end_ts - 1) - ts_idx
+    return start_ts + ts_idx
+
 def run_cuda_worker(config):
     run_id = config['runId']
     worker_id = config['workerId']
     algo = config['algo']
-    start_ts = config['startTs']
-    end_ts = config['endTs']
+    direction, start_ts, end_ts, anchor_ts = resolve_direction(config)
     run_seed = config['runSeed']
     target_addresses = set(config['targetAddresses'].keys())
     checkpoint_interval_ms = config.get('checkpointIntervalMs', 5000)
+    if direction == "backward":
+        print(
+            f"[CUDA Worker {worker_id}] Backward window anchor {anchor_ts}. "
+            "This GPU path does not seed key bytes from the timestamp; "
+            "use node supervisor.js for the time-seeded CPU scan.",
+            file=sys.stderr,
+        )
     
     checkpoint = load_checkpoint(run_id, worker_id)
     cursor = checkpoint['cursor'] if checkpoint else 0
@@ -104,6 +135,14 @@ def run_cuda_worker(config):
     j_max = 30000
     i_max = 11
     total_cursors = total_ts * j_max * i_max
+
+    def current_ts(cursor_value):
+        ts_idx = (cursor_value - 1) // (j_max * i_max) if cursor_value else 0
+        if ts_idx < 0:
+            ts_idx = 0
+        if ts_idx >= total_ts:
+            ts_idx = total_ts - 1
+        return timestamp_at(start_ts, end_ts, ts_idx, direction)
     
     start_time = time.time()
     last_checkpoint_time = start_time
@@ -162,6 +201,8 @@ def run_cuda_worker(config):
                 'keysProcessed': keys_processed,
                 'kps': kps,
                 'lastUpdate': time.strftime('%Y-%m-%dT%H:%M:%S'),
+                'currentTs': current_ts(cursor),
+                'direction': direction,
                 'algo': algo,
                 'progress': (cursor / total_cursors) * 100
             })
@@ -174,6 +215,8 @@ def run_cuda_worker(config):
         'keysProcessed': keys_processed,
         'kps': kps,
         'lastUpdate': time.strftime('%Y-%m-%dT%H:%M:%S'),
+        'currentTs': start_ts if direction == "backward" else end_ts,
+        'direction': direction,
         'algo': algo,
         'progress': 100,
         'completed': True
