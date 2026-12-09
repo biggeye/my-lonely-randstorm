@@ -78,7 +78,8 @@ To get started, follow these steps:
 2. **Edit the configuration** to set your parameters:
    - `algo`: Algorithm choice (0, 1, or 2)
    - `startTs` / `endTs`: Half-open timestamp range `[startTs, endTs)` in milliseconds
-   - `direction`: `forward` (default) or `backward`. Backward starts at `endTs - 1` and walks down to `startTs`
+   - `anchorTs`: Timestamp that selects the day the scan claims first
+   - `direction`: `forward` (default) or `backward`. Backward claims the anchor day, then earlier days
    - `workerCount`: Number of CPU workers
    - `cudaWorkerCount`: Number of GPU workers (optional)
    - `targetAddresses`: Bitcoin addresses to search for
@@ -104,6 +105,9 @@ Configuration files are JSON format with the following structure:
   "algo": 0,
   "startTs": 1733259991530,
   "endTs": 1733269991529,
+  "anchorTs": 1733259991530,
+  "direction": "forward",
+  "leaseMs": 30000,
   "workerCount": 2,
   "cudaWorkerCount": 0,
   "runSeed": 12345,
@@ -124,9 +128,10 @@ Configuration files are JSON format with the following structure:
 **Parameters:**
 - `runId`: Unique identifier for this run
 - `algo`: Random algorithm (0 = randomv8, 1 = randomFF, 2 = randomFF2)
-- `startTs`/`endTs`: Half-open timestamp range `[startTs, endTs)` in milliseconds. `endTs` must be greater than `startTs`. Putting the later time in `startTs` does not scan backward; that range is rejected.
-- `direction`: `forward` (default) or `backward`. Forward visits `startTs`, `startTs + 1`, … `endTs - 1`. Backward visits `endTs - 1`, `endTs - 2`, … `startTs`. Existing configs omit this and stay forward.
-- `anchorTs`: Optional. Must equal the first timestamp scanned (`startTs` forward, `endTs - 1` backward) or the process exits.
+- `startTs`/`endTs`: Half-open timestamp range `[startTs, endTs)` in milliseconds. `endTs` must be greater than `startTs`. Days are 86,400,000 ms slices counted from `startTs`.
+- `anchorTs`: Timestamp inside the range that selects the starting day. Defaults to `startTs`.
+- `direction`: `forward` (default) or `backward`. Forward claims days at or after the anchor day, low to high. Backward claims days at or before the anchor day, high to low. Inside a claimed day, offsets still increase.
+- `leaseMs`: How long a worker may hold a day range before another worker can reclaim it.
 - `workerCount`: Number of CPU worker processes
 - `cudaWorkerCount`: Number of GPU worker processes (requires CUDA)
 - `runSeed`: Seed for deterministic random number generation
@@ -139,7 +144,7 @@ Configuration files are JSON format with the following structure:
 
 ### Friend target
 
-`config.friend.json` searches `1LdRcdxfbSnmCYYNdeYpUnztiYzVfBEQeC` backward from 2011-03-02T00:00:00.000Z (`anchorTs` `1299024000000`, the first timestamp). The window is 10,000,000 ms, through 2011-03-01T21:13:20.001Z. March 2, 2011 is the early edge of the Randstorm/BitcoinJS era (about 2011–2015); scanning backward leaves that era quickly. Lower `startTs` to look further back and keep `endTs` at `anchorTs + 1`.
+`config.friend.json` searches `1LdRcdxfbSnmCYYNdeYpUnztiYzVfBEQeC` backward from 2011-03-02T00:00:00.000Z (`anchorTs` `1299024000000`). `startTs` is 2011-03-01T00:00:00.000Z and `endTs` is `anchorTs + 1`, so the anchor day is that single millisecond and the previous day is all of March 1. The cursor claims the anchor day first, then March 1. March 2, 2011 is the early edge of the Randstorm/BitcoinJS era (about 2011–2015); scanning backward leaves that era quickly. Lower `startTs` by whole days to look further back and keep `endTs` at `anchorTs + 1`.
 
 `npm start` still loads `config.example.json` and does not use this target. The CPU supervisor is the path that seeds keys from the timestamp:
 
@@ -149,13 +154,13 @@ node supervisor.js config.friend.json
 
 `npm run start:friend` is the same command.
 
-The same address is listed in `keysToFind.json` for legacy mode. Legacy walks forward unless the fourth argument is `backward`:
+The same address is listed in `keysToFind.json` for legacy mode. Legacy `index.js` still walks the half-open range one millisecond at a time, and `backward` starts at `endTs - 1`:
 
 ```bash
-node index.js 0 1299014000001 1299024000001 backward
+node index.js 0 1298937600000 1299024000001 backward
 ```
 
-This repository is public. A committed target is visible to anyone. Copy the config to `config.local.json` (git-ignored) if the address should stay only on your machine. The CUDA worker does not seed key bytes from the timestamp; use the CPU supervisor for this window.
+This repository is public. A committed target is visible to anyone. Copy the config to `config.local.json` (git-ignored) if the address should stay only on your machine. The CPU supervisor is the path that seeds keys from the timestamp. The CUDA worker claims the same day direction in its own cursor file, and its key bytes are not the CPU ArcFour search.
 
 ### Running with CPU Workers
 

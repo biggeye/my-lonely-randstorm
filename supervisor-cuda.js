@@ -1,40 +1,20 @@
 const { fork, spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { resolveScanWindow } = require("./scan-window");
+const { applyRunDefaults, seedRun, writeRunManifest } = require("./cursor-store");
 
 class SupervisorCuda {
   constructor(config) {
-    this.scan = resolveScanWindow(config);
-    this.config = config;
+    this.config = applyRunDefaults(config);
     this.workers = [];
     this.workerProcesses = [];
-    this.runId = config.runId || `run-${Date.now()}`;
+    this.runId = this.config.runId || `run-${Date.now()}`;
+    this.config.runId = this.runId;
     this.saveManifest();
   }
 
   saveManifest() {
-    const runsDir = "runs";
-    if (!fs.existsSync(runsDir)) {
-      fs.mkdirSync(runsDir, { recursive: true });
-    }
-    const manifestPath = path.join(runsDir, `${this.runId}.json`);
-    fs.writeFileSync(manifestPath, JSON.stringify({
-      runId: this.runId,
-      algo: this.config.algo,
-      direction: this.scan.direction,
-      anchorTs: this.scan.anchorTs,
-      startTs: this.config.startTs,
-      endTs: this.config.endTs,
-      workerCount: this.config.workerCount,
-      cudaWorkerCount: this.config.cudaWorkerCount || 0,
-      runSeed: this.config.runSeed,
-      targetAddresses: this.config.targetAddresses,
-      telegramChatId: this.config.telegramChatId,
-      telegramSecret: this.config.telegramSecret,
-      createdAt: new Date().toISOString(),
-      status: "running"
-    }, null, 2));
+    writeRunManifest(this.runId, this.config);
   }
 
   updateManifestStatus(status) {
@@ -51,11 +31,9 @@ class SupervisorCuda {
   start() {
     const cpuWorkers = this.config.workerCount || 0;
     const gpuWorkers = this.config.cudaWorkerCount || 0;
-    
+    const seeded = seedRun(this.config);
     console.log(`Starting run ${this.runId} with ${cpuWorkers} CPU workers and ${gpuWorkers} GPU workers`);
-    console.log(
-      `Scan ${this.scan.direction} from anchor ${this.scan.anchorTs} (${new Date(this.scan.anchorTs).toISOString()}) range=[${this.scan.startTs}, ${this.scan.endTs}) (${this.scan.windowMs} ms)`
-    );
+    console.log(`Cursor store: ${seeded.totalDays} day ranges, direction=${seeded.direction}, anchorDay=${seeded.anchorDay}`);
     
     for (let i = 0; i < cpuWorkers; i++) {
       this.startCpuWorker(i);
@@ -77,22 +55,7 @@ class SupervisorCuda {
   }
 
   startCpuWorker(workerId) {
-    const workerConfig = {
-      runId: this.runId,
-      workerId,
-      algo: this.config.algo,
-      direction: this.scan.direction,
-      anchorTs: this.scan.anchorTs,
-      startTs: this.config.startTs,
-      endTs: this.config.endTs,
-      runSeed: this.config.runSeed,
-      workerCount: this.config.workerCount || 1,
-      targetAddresses: this.config.targetAddresses,
-      telegramChatId: this.config.telegramChatId,
-      telegramSecret: this.config.telegramSecret,
-      checkpointIntervalMs: this.config.checkpointIntervalMs || 5000
-    };
-
+    const workerConfig = this.workerConfig(workerId);
     const workerProcess = fork("worker.js", [JSON.stringify(workerConfig)]);
     
     workerProcess.on("message", (msg) => {
@@ -117,20 +80,33 @@ class SupervisorCuda {
     this.workers[workerId] = { workerId, status: "starting", type: "cpu" };
   }
 
-  startGpuWorker(workerId) {
-    const workerConfig = {
+  workerConfig(workerId) {
+    return {
       runId: this.runId,
       workerId,
       algo: this.config.algo,
-      direction: this.scan.direction,
-      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
+      anchorTs: this.config.anchorTs,
+      direction: this.config.direction,
+      leaseMs: this.config.leaseMs,
+      chunkCursors: this.config.chunkCursors,
       runSeed: this.config.runSeed,
       targetAddresses: this.config.targetAddresses,
-      checkpointIntervalMs: this.config.checkpointIntervalMs || 5000
+      telegramChatId: this.config.telegramChatId,
+      telegramSecret: this.config.telegramSecret,
+      checkpointIntervalMs: this.config.checkpointIntervalMs || 5000,
+      targetMode: this.config.targetMode || "set",
+      targetFile: this.config.targetFile || null,
+      bloomSizeBits: this.config.bloomSizeBits || 8_388_608,
+      bloomHashCount: this.config.bloomHashCount || 7,
     };
+  }
 
+  startGpuWorker(workerId) {
+    const workerConfig = this.workerConfig(workerId);
+    delete workerConfig.telegramChatId;
+    delete workerConfig.telegramSecret;
     const workerProcess = spawn("python3", ["cuda-worker.py", JSON.stringify(workerConfig)]);
     
     workerProcess.stdout.on("data", (data) => {
@@ -143,13 +119,14 @@ class SupervisorCuda {
 
     workerProcess.on("exit", (code) => {
       console.log(`GPU Worker ${workerId} exited with code ${code}`);
-      if (code !== 0 && !this.shuttingDown) {
+      if (this.shuttingDown) return;
+      if (code !== 0) {
         console.log(`Restarting GPU worker ${workerId}...`);
         setTimeout(() => this.startGpuWorker(workerId), 1000);
-      } else {
-        this.workers[workerId] = { ...this.workers[workerId], completed: true };
-        this.checkAllCompleted();
+        return;
       }
+      this.workers[workerId] = { ...this.workers[workerId], completed: true };
+      this.checkAllCompleted();
     });
 
     this.workerProcesses[workerId] = workerProcess;

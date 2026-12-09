@@ -304,7 +304,10 @@
                     const results = await resultsResponse.json();
                     
                     const statusClass = `status-${run.status}`;
-                    const progress = status.avgProgress || 0;
+                    const progress = status.cursor?.progress ?? status.avgProgress ?? 0;
+                    const cursorLine = status.cursor
+                        ? `<div class="detail-label" style="margin-top: 8px;">${status.cursor.doneCount} done · ${status.cursor.inProgressCount} in progress · ${status.cursor.pendingCount} pending</div>`
+                        : '';
                     
                     let workersHTML = '';
                     if (status.workers && status.workers.length > 0) {
@@ -367,10 +370,11 @@
                                 </div>
                             </div>
                             <div class="progress-bar-container">
-                                <div class="progress-bar" style="width: ${progress}%">
+                                <div class="progress-bar" style="width: ${Math.min(progress, 100)}%">
                                     ${progress.toFixed(2)}%
                                 </div>
                             </div>
+                            ${cursorLine}
                             ${workersHTML}
                             ${resultsHTML}
                         </div>

@@ -1,39 +1,20 @@
 const { fork } = require("child_process");
 const fs = require("fs");
 const path = require("path");
-const { resolveScanWindow } = require("./scan-window");
+const { applyRunDefaults, seedRun, writeRunManifest } = require("./cursor-store");
 
 class Supervisor {
   constructor(config) {
-    this.scan = resolveScanWindow(config);
-    this.config = config;
+    this.config = applyRunDefaults(config);
     this.workers = [];
     this.workerProcesses = [];
-    this.runId = config.runId || `run-${Date.now()}`;
+    this.runId = this.config.runId || `run-${Date.now()}`;
+    this.config.runId = this.runId;
     this.saveManifest();
   }
 
   saveManifest() {
-    const runsDir = "runs";
-    if (!fs.existsSync(runsDir)) {
-      fs.mkdirSync(runsDir, { recursive: true });
-    }
-    const manifestPath = path.join(runsDir, `${this.runId}.json`);
-    fs.writeFileSync(manifestPath, JSON.stringify({
-      runId: this.runId,
-      algo: this.config.algo,
-      direction: this.scan.direction,
-      anchorTs: this.scan.anchorTs,
-      startTs: this.config.startTs,
-      endTs: this.config.endTs,
-      workerCount: this.config.workerCount,
-      runSeed: this.config.runSeed,
-      targetAddresses: this.config.targetAddresses,
-      telegramChatId: this.config.telegramChatId,
-      telegramSecret: this.config.telegramSecret,
-      createdAt: new Date().toISOString(),
-      status: "running"
-    }, null, 2));
+    writeRunManifest(this.runId, this.config);
   }
 
   updateManifestStatus(status) {
@@ -48,11 +29,10 @@ class Supervisor {
   }
 
   start() {
+    const seeded = seedRun(this.config);
     console.log(`Starting run ${this.runId} with ${this.config.workerCount} workers`);
-    console.log(
-      `Scan ${this.scan.direction} from anchor ${this.scan.anchorTs} (${new Date(this.scan.anchorTs).toISOString()}) range=[${this.scan.startTs}, ${this.scan.endTs}) (${this.scan.windowMs} ms)`
-    );
-    
+    console.log(`Cursor store: ${seeded.totalDays} day ranges, direction=${seeded.direction}, anchorDay=${seeded.anchorDay}`);
+
     for (let i = 0; i < this.config.workerCount; i++) {
       this.startWorker(i);
     }
@@ -73,20 +53,21 @@ class Supervisor {
       runId: this.runId,
       workerId,
       algo: this.config.algo,
-      direction: this.scan.direction,
-      anchorTs: this.scan.anchorTs,
       startTs: this.config.startTs,
       endTs: this.config.endTs,
+      anchorTs: this.config.anchorTs,
+      direction: this.config.direction,
+      leaseMs: this.config.leaseMs,
+      chunkCursors: this.config.chunkCursors,
       runSeed: this.config.runSeed,
       targetAddresses: this.config.targetAddresses,
       telegramChatId: this.config.telegramChatId,
       telegramSecret: this.config.telegramSecret,
-      checkpointIntervalMs: this.config.checkpointIntervalMs || 5000
-      ,workerCount: this.config.workerCount
-      ,targetMode: this.config.targetMode || "set"
-      ,targetFile: this.config.targetFile || null
-      ,bloomSizeBits: this.config.bloomSizeBits || 8_388_608
-      ,bloomHashCount: this.config.bloomHashCount || 7
+      checkpointIntervalMs: this.config.checkpointIntervalMs || 5000,
+      targetMode: this.config.targetMode || "set",
+      targetFile: this.config.targetFile || null,
+      bloomSizeBits: this.config.bloomSizeBits || 8_388_608,
+      bloomHashCount: this.config.bloomHashCount || 7,
     };
 
     const workerProcess = fork("worker.js", [JSON.stringify(workerConfig)]);
@@ -94,6 +75,8 @@ class Supervisor {
     workerProcess.on("message", (msg) => {
       if (msg.type === "progress") {
         this.workers[workerId] = msg;
+      } else if (msg.type === "paused") {
+        this.workers[workerId] = { ...this.workers[workerId], ...msg, paused: true };
       } else if (msg.type === "completed") {
         console.log(`Worker ${workerId} completed`);
         this.workers[workerId] = { ...this.workers[workerId], completed: true };
