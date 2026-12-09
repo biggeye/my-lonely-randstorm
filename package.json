@@ -21,10 +21,14 @@
   ],
   "author": "",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "start": "node supervisor.js config.example.json",
     "start:gpu": "node supervisor-cuda.js config-gpu.example.json",
     "dashboard": "node dashboard-server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/resume-cursor.test.js",
     "legacy": "concurrently \"node index.js 0 1733259991530 1733269991529\" \"node index.js 1 1733259991530 1733269991529\" \"node index.js 2 1733259991530 1733269991529\""
   },
   "dependencies": {

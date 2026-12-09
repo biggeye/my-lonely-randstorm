@@ -3,8 +3,11 @@ import sys
 import json
 import os
 import time
+import signal
 import hashlib
 from pathlib import Path
+
+from cursor_store import CursorStore, anchor_day_index, cursor_index
 
 try:
     import numpy as np
@@ -39,22 +42,6 @@ def generate_bitcoin_address(public_key_bytes):
     version = b'\x00'
     pubkey_hash = hash160(public_key_bytes)
     return base58check_encode(version + pubkey_hash)
-
-def load_checkpoint(run_id, worker_id):
-    checkpoint_path = Path("state") / f"run-{run_id}-worker-{worker_id}.json"
-    if checkpoint_path.exists():
-        with open(checkpoint_path, 'r') as f:
-            return json.load(f)
-    return None
-
-def save_checkpoint(run_id, worker_id, checkpoint):
-    state_dir = Path("state")
-    state_dir.mkdir(exist_ok=True)
-    checkpoint_path = state_dir / f"run-{run_id}-worker-{worker_id}.json"
-    temp_path = checkpoint_path.with_suffix('.json.tmp')
-    with open(temp_path, 'w') as f:
-        json.dump(checkpoint, f, indent=2)
-    temp_path.rename(checkpoint_path)
 
 def append_result(run_id, result):
     results_dir = Path("results")
@@ -92,94 +79,91 @@ def run_cuda_worker(config):
     algo = config['algo']
     start_ts = config['startTs']
     end_ts = config['endTs']
+    anchor_ts = config.get('anchorTs', start_ts)
+    direction = config.get('direction', 'forward')
     run_seed = config['runSeed']
-    target_addresses = set(config['targetAddresses'].keys())
+    target_addresses = set(config.get('targetAddresses', {}).keys())
     checkpoint_interval_ms = config.get('checkpointIntervalMs', 5000)
-    
-    checkpoint = load_checkpoint(run_id, worker_id)
-    cursor = checkpoint['cursor'] if checkpoint else 0
-    keys_processed = checkpoint['keysProcessed'] if checkpoint else 0
-    
-    total_ts = end_ts - start_ts
-    j_max = 30000
-    i_max = 11
-    total_cursors = total_ts * j_max * i_max
-    
-    start_time = time.time()
-    last_checkpoint_time = start_time
-    last_progress_time = start_time
-    
-    print(f"[CUDA Worker {worker_id}] Starting from cursor {cursor}/{total_cursors}")
-    
-    batch_size = 10000
-    
-    while cursor < total_cursors:
-        batch_end = min(cursor + batch_size, total_cursors)
-        
-        for c in range(cursor, batch_end):
-            try:
-                private_key_bytes = generate_private_key_bytes(c, run_seed, algo)
-                
-                privkey = secp256k1.PrivateKey(private_key_bytes)
-                pubkey_uncompressed = privkey.pubkey.serialize(compressed=False)
-                pubkey_compressed = privkey.pubkey.serialize(compressed=True)
-                
-                addr_uncompressed = generate_bitcoin_address(pubkey_uncompressed)
-                addr_compressed = generate_bitcoin_address(pubkey_compressed)
-                
-                if addr_compressed in target_addresses or addr_uncompressed in target_addresses:
-                    result = {
-                        'address': addr_compressed,
-                        'privateKey': private_key_bytes.hex(),
-                        'cursor': c,
-                        'workerId': worker_id,
-                        'foundAt': time.strftime('%Y-%m-%dT%H:%M:%S')
-                    }
-                    append_result(run_id, result)
-                    print(f"[CUDA Worker {worker_id}] Match found: {addr_compressed}")
-                
-                keys_processed += 2
-                
-            except Exception as e:
-                pass
-        
-        cursor = batch_end
-        
-        now = time.time()
-        
-        if now - last_progress_time > 10:
-            elapsed = now - start_time
-            kps = keys_processed / elapsed if elapsed > 0 else 0
-            progress = (cursor / total_cursors) * 100
-            print(f"[CUDA Worker {worker_id}] Progress: {progress:.2f}% | Keys: {keys_processed} | KPS: {kps:.2f}")
-            last_progress_time = now
-        
-        if now - last_checkpoint_time > (checkpoint_interval_ms / 1000):
-            elapsed = now - start_time
-            kps = keys_processed / elapsed if elapsed > 0 else 0
-            save_checkpoint(run_id, worker_id, {
-                'cursor': cursor,
-                'keysProcessed': keys_processed,
-                'kps': kps,
-                'lastUpdate': time.strftime('%Y-%m-%dT%H:%M:%S'),
-                'algo': algo,
-                'progress': (cursor / total_cursors) * 100
-            })
-            last_checkpoint_time = now
-    
-    elapsed = time.time() - start_time
-    kps = keys_processed / elapsed if elapsed > 0 else 0
-    save_checkpoint(run_id, worker_id, {
-        'cursor': cursor,
-        'keysProcessed': keys_processed,
-        'kps': kps,
-        'lastUpdate': time.strftime('%Y-%m-%dT%H:%M:%S'),
-        'algo': algo,
-        'progress': 100,
-        'completed': True
-    })
-    
-    print(f"[CUDA Worker {worker_id}] Completed. Total keys: {keys_processed}, KPS: {kps:.2f}")
+    lease_ms = config.get('leaseMs', max(checkpoint_interval_ms * 3, 15000))
+    anchor_day = anchor_day_index(start_ts, end_ts, anchor_ts)
+    stop = {'requested': False}
+
+    def request_stop(signum, _frame):
+        stop['requested'] = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+    # CUDA key generation is not the CPU ArcFour search, so it must not mark
+    # the shared CPU day_cursor rows done. Resume state lives in its own file.
+    store = CursorStore(run_id, suffix="-cuda")
+    try:
+        store.seed_window(start_ts, end_ts, anchor_ts, direction, config.get('chunkCursors'))
+        print(f"[CUDA Worker {worker_id}] Claiming contiguous days {direction} from anchor {anchor_ts}")
+        start_time = time.time()
+        last_checkpoint_time = start_time
+        last_progress_time = start_time
+        keys_processed = 0
+        batch_size = 10000
+
+        while True:
+            claim = store.claim_next(worker_id, direction, anchor_day, lease_ms)
+            if claim is None:
+                break
+            offset = claim['checked_offset']
+            end_offset = claim['end_offset']
+            day = claim['day']
+            start_offset = claim['start_offset']
+            print(f"[CUDA Worker {worker_id}] day {day} at offset {offset}/{end_offset}")
+
+            while offset < end_offset:
+                if stop['requested']:
+                    store.checkpoint(day, start_offset, offset, worker_id)
+                    print(f"[CUDA Worker {worker_id}] Paused at day {day} offset {offset}")
+                    return
+                batch_end = min(offset + batch_size, end_offset)
+                for cursor in range(offset, batch_end):
+                    try:
+                        private_key_bytes = generate_private_key_bytes(cursor_index(day, cursor), run_seed, algo)
+                        privkey = secp256k1.PrivateKey(private_key_bytes)
+                        pubkey_uncompressed = privkey.pubkey.serialize(compressed=False)
+                        pubkey_compressed = privkey.pubkey.serialize(compressed=True)
+                        addr_uncompressed = generate_bitcoin_address(pubkey_uncompressed)
+                        addr_compressed = generate_bitcoin_address(pubkey_compressed)
+                        if addr_compressed in target_addresses or addr_uncompressed in target_addresses:
+                            result = {
+                                'address': addr_compressed,
+                                'privateKey': private_key_bytes.hex(),
+                                'cursor': str(cursor_index(day, cursor)),
+                                'day': day,
+                                'offset': cursor,
+                                'workerId': worker_id,
+                                'foundAt': time.strftime('%Y-%m-%dT%H:%M:%S')
+                            }
+                            append_result(run_id, result)
+                            print(f"[CUDA Worker {worker_id}] Match found: {addr_compressed}")
+                        keys_processed += 2
+                    except Exception:
+                        keys_processed += 2
+                offset = batch_end
+                now = time.time()
+                if now - last_progress_time > 10:
+                    elapsed = now - start_time
+                    kps = keys_processed / elapsed if elapsed > 0 else 0
+                    print(f"[CUDA Worker {worker_id}] Keys: {keys_processed} | KPS: {kps:.2f} | day {day} offset {offset}")
+                    last_progress_time = now
+                if now - last_checkpoint_time > (checkpoint_interval_ms / 1000):
+                    store.checkpoint(day, start_offset, offset, worker_id)
+                    last_checkpoint_time = now
+
+            store.checkpoint(day, start_offset, end_offset, worker_id)
+            store.mark_done(day, start_offset, worker_id)
+
+        elapsed = time.time() - start_time
+        kps = keys_processed / elapsed if elapsed > 0 else 0
+        print(f"[CUDA Worker {worker_id}] Completed. Total keys: {keys_processed}, KPS: {kps:.2f}")
+    finally:
+        store.close()
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
